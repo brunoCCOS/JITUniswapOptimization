@@ -73,16 +73,25 @@ class AnalyticalOptimizer:
         self.swap = swap
         self.price0 = price0
         self.price1 = price1
+        self.last_run = None  # diagnostic only: no changes to candidate selection
 
     # ------------------------------------------------------------------ #
 
     def optimize(self, budget) -> dict:
         """Return {lower_tick, upper_tick, liquidity, utility} for the best range. `budget` is expressed in dollars."""
+        budget = float(budget)  # analytical closed form is floating-point approximation
+        # A zero budget or zero swap has an exact feasible no-liquidity optimum.
+        # Do not call simulate_swap() with amount zero: it returns None.
+        if not math.isfinite(budget) or budget < 0:
+            raise ValueError("budget must be finite and nonnegative")
+        if budget == 0 or float(self.swap.amount_in) == 0:
+            self.last_run = {"selection_model": "KH_closed_form", "analytical_selection_utility_usd": 0.0, "analytical_score_status": "zero_budget_or_amount", "candidate_pairs": 0}
+            return self._empty()
         state = self.swap.state
         ts = state.tick_space
         tick_idx_offset = state.tick_idx_offset
         dec0, dec1 = state.dec0, state.dec1
-        F = 1.0 + float(state.fee_rate)
+        F = 1.0 / (1.0 - float(state.fee_rate))
         Delta_x = float(self.swap.amount_in)
         direction_up = not self.swap.zeroForOne
 
@@ -120,7 +129,9 @@ class AnalyticalOptimizer:
         # the paper), not [start_tick, start_tick+ts) -- that range would have
         # zero width between its own lower bound and the price, which makes
         # delta_inv_sqrt_part_range == 0 (ZeroDivisionError in _precompute).
-        if float(canon_sqrt(start_tick)) == float(init_sqrt):
+        # An upward swap starts *above* an exact tick boundary; only the
+        # downward direction starts in the range immediately below it.
+        if not direction_up and float(canon_sqrt(start_tick)) == float(init_sqrt):
             start_tick = self._move_tick_idx(start_tick, -1, ts)
 
         # simulate_swap must be fed the same net (fee-stripped) amount that
@@ -128,11 +139,14 @@ class AnalyticalOptimizer:
         # it walk one range too far, adding a trailing zero-trade range whose
         # P == 0 can divide by zero downstream.
         net_amount = Delta_x / F
-        _, end_range, remaining = self.simulate_swap(
-            Decimal(init_sqrt), state.passive_dict, 
+        no_jit_result = self.simulate_swap(
+            Decimal(init_sqrt), state.passive_dict,
             {}, net_amount, tick_idx_offset, ts, dec0, dec1,
             canon_sqrt, canon_tick_idx, canon_get_next_tick_idx, direction_up
         )
+        if no_jit_result is None:
+            raise ValueError("KH: no-JIT counterfactual exhausted initialized passive-liquidity coverage")
+        _, end_range, remaining = no_jit_result
         end_tick = end_range[0]
 
         ranges = self._build_ranges(start_tick, end_tick, ts, direction_up)
@@ -284,6 +298,8 @@ class AnalyticalOptimizer:
                 )
             )
 
+            if delta_inv_sqrt_part_range <= 0:
+                raise ValueError("KH: degenerate partial range near tick boundary; analytical solution undefined")
             L_max = dx / delta_inv_sqrt_part_range - P  # Eq. (32)
             L_min = max(0, L_max)  # Eq. (37)
             
@@ -361,6 +377,10 @@ class AnalyticalOptimizer:
         if num_ranges == 1:
             p = params[0]
             L_m = self._proposition_3_1(p, F, L_max = 0)
+            # The single-range branch is a closed-form decision, not scored
+            # with the same two-range comparison used below. Do not invent a
+            # comparable internal objective value.
+            self.last_run = {"selection_model": "KH_closed_form", "analytical_selection_utility_usd": None, "analytical_score_status": "single_range_not_exposed", "candidate_pairs": 0}
             return [{"lower_tick": p.lower_idx, "upper_tick": p.upper_idx, "liquidity": L_m}]
     
         for j in range(num_ranges-1):
@@ -379,6 +399,7 @@ class AnalyticalOptimizer:
                 ]
                 best_utility = utility_value
             
+        self.last_run = {"selection_model": "KH_closed_form", "analytical_selection_utility_usd": float(best_utility), "analytical_score_status": "ranked_pairwise_candidates" if best_positions else "no_liquidity_selected", "candidate_pairs": num_ranges - 1}
         return best_positions
 
     # ------------------------------------------------------------------ #

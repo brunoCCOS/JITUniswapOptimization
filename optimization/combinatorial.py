@@ -52,7 +52,8 @@ class CombinatorialOptimizer:
         start_tick, _ = get_rounded_tick(current_tick, ts)
 
         best = {"lower_tick": None, "upper_tick": None, "liquidity": None}
-        best_utility = float("-inf")
+        best_utility = 0.0  # no-trade is feasible when capital is an upper bound
+        start_time = time.monotonic()
         deadline = (
             time.monotonic() + time_constrain
             if time_constrain is not None
@@ -110,6 +111,15 @@ class CombinatorialOptimizer:
 
                 count += 1
 
+        self.last_run = {
+            "candidate_count": count,
+            "time_limit_s": time_constrain,
+            "elapsed_s": time.monotonic() - start_time,
+            "truncated": truncated,
+            "timed_out": timed_out,
+            "status": "candidate_cap" if truncated else "time_limit" if timed_out else "completed",
+            "best_utility": best_utility,
+        }
         if truncated:
             print(f"[combinatorial] max_number_pos={max_number_pos} reached at "
                   f"width {width}/{max_width}; wider positions skipped "
@@ -118,4 +128,8 @@ class CombinatorialOptimizer:
             print(f"[combinatorial] time_constrain={time_constrain} seconds reached; "
                   "returning the best position evaluated so far.", file=sys.stderr)
 
+        if best["lower_tick"] is None:
+            best = {"lower_tick": (start_tick // ts) * ts,
+                    "upper_tick": ((start_tick // ts) + 1) * ts,
+                    "liquidity": 0}
         return best

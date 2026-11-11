@@ -111,8 +111,30 @@ def get_tick_from_sqrt_price(
         # actual price. That then makes delta_inv_sqrt_part_range negative in
         # analytical._precompute (q_hat < lower) and consumed negative in
         # simulate_swap -- about 0.5/tick_space of swaps are affected.
-        tick = (transformed_tick_idx - Decimal(offset)).to_integral_value(rounding = ROUND_FLOOR)
-        tick = (tick // tick_space) * tick_space
+        # Decimal floor division truncates toward zero for negative operands.
+        # Convert to a Python int first so // implements mathematical floor.
+        base_tick = int((transformed_tick_idx - Decimal(offset)).to_integral_value(rounding=ROUND_FLOOR))
+        tick = offset + (base_tick // tick_space) * tick_space
+
+        # log10 loses a few ulps even if sqrt_price was produced *exactly*
+        # by get_sqrt_price_from_tick(). Correct the candidate by comparing
+        # against the same Decimal tick-to-price function as the forward map.
+        # This also gives an exact lower-inclusive boundary convention.
+        def at(k):
+            return get_sqrt_price_from_tick(
+                k, dec0, dec1, base=base, relative=False,
+                offset=offset, tick_space=tick_space, human=human,
+            )
+        query_price = Decimal(sqrt_price)
+        for _ in range(8):
+            if at(tick) > query_price:
+                tick -= tick_space
+            elif at(tick + tick_space) <= query_price:
+                tick += tick_space
+            else:
+                break
+        else:
+            raise ArithmeticError("tick conversion did not converge near boundary")
 
     return int(tick)
 

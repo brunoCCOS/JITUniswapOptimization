@@ -7,3 +7,7 @@ requires-python = ">=3.10"
 dependencies = [
     "numpy>=2.2.6",
 ]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["optimization*", "uniswap_utils*"]
