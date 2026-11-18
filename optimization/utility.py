@@ -42,6 +42,12 @@ class Utility:
         return self.positions_utility(position)
 
     def positions_utility(self, position: Position | list[Position]):
+        return self._evaluate_position(position, breakdown=False)
+
+    def positions_utility_components(self, position: Position | list[Position]) -> dict:
+        return self._evaluate_position(position, breakdown=True)
+
+    def _evaluate_position(self, position: Position | list[Position], breakdown: bool):
         positions = [position] if type(position) is Position else position
 
         init_amt0, init_amt1 = 0, 0
@@ -77,7 +83,26 @@ class Utility:
 
         utility_max = price_impact + fees
         
-        return utility_max
+        if not breakdown:
+            return utility_max
+        # Raw sqrtPriceX96 and integer tick are essential to replay the outcome.
+        # Amounts are token quantities held by the evaluated JIT position,
+        # excluding uncollected fees, NOT the pool's entire token reserves.
+        return {
+            "utility_usd": float(utility_max),
+            "fees_usd": float(fees),
+            "inventory_pnl_usd": float(price_impact),
+            "initial_value_usd": float(init_value),
+            "final_value_usd": float(end_value),
+            "initial_token0_amount": str(init_amt0),
+            "initial_token1_amount": str(init_amt1),
+            "final_token0_amount": str(end_amt0),
+            "final_token1_amount": str(end_amt1),
+            "simulation_final_sqrtPriceX96": str(raw),
+            "simulation_final_tick": int(sim_max["final_tick"]),
+            "simulation_amount_in_raw": str(sim_max["raw_diagnostics"]["amount_in_raw"]),
+            "simulation_amount_out_raw": str(sim_max["raw_diagnostics"]["amount_out_raw"]),
+        }
 
     def optimize(self,
                  budget,
