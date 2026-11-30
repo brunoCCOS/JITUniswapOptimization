@@ -10,7 +10,6 @@ basis.
 from decimal import Decimal
 from uniswap_utils.utils import sqrt_price_from_tick
 from uniswap_utils import Numerical
-import numpy as np
 
 class Position:
     def __init__(self,
@@ -79,7 +78,7 @@ class Position:
         else:
             liquidity = budget / (((Decimal(1) / current_sqrtP) - (Decimal(1) / sqrtP_upper))*price0 + (current_sqrtP - sqrtP_lower) * price1)
 
-        return np.float64(liquidity)
+        return liquidity
 
 
     def tokens(
@@ -126,5 +125,5 @@ class Position:
         else:
             token0 = liquidity * ((Decimal(1) / current_sqrtP) - (Decimal(1) / sqrtP_upper))
             token1 = liquidity * (current_sqrtP - sqrtP_lower)
-        return np.float64(token0), np.float64(token1)
+        return token0, token1
 

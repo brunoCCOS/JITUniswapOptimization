@@ -17,3 +17,5 @@ class State:
     dec0: int
     dec1: int
     tick_idx_offset: int = 0
+    raw_sqrt_x96: int | None = None
+    passive_raw: dict[int, int] | None = None

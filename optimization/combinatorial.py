@@ -32,7 +32,7 @@ class CombinatorialOptimizer:
         self.swap = utility.swap
 
     def optimize(self, budget, opt_func=ternary_search_max,
-                 max_number_pos=MAX_NUMBER_POS,
+                 max_number_pos=None,
                  time_constrain=60,
                  **func_args) -> dict:
         """Return the best position {lower_tick, upper_tick, liquidity}.
@@ -52,7 +52,8 @@ class CombinatorialOptimizer:
         start_tick, _ = get_rounded_tick(current_tick, ts)
 
         best = {"lower_tick": None, "upper_tick": None, "liquidity": None}
-        best_utility = float("-inf")
+        best_utility = 0.0  # no-trade is feasible when capital is an upper bound
+        start_time = time.monotonic()
         deadline = (
             time.monotonic() + time_constrain
             if time_constrain is not None
@@ -77,6 +78,7 @@ class CombinatorialOptimizer:
         max_width = (hi - lo) // ts + 1
 
         count = 0
+        history = [{"elapsed_s": 0.0, "candidate_count": 0, "best_utility_usd": 0.0, "tick_lower": None, "tick_upper": None}]
         truncated = False
         timed_out = False
         for width in range(1, max_width + 1):
@@ -90,7 +92,7 @@ class CombinatorialOptimizer:
                 b = a + width * ts
                 if b > hi + ts:
                     continue
-                if count >= max_number_pos:
+                if max_number_pos is not None and count >= max_number_pos:
                     truncated = True
                     break
 
@@ -107,9 +109,23 @@ class CombinatorialOptimizer:
                 if opt_utility > best_utility:
                     best_utility = opt_utility
                     best = {"lower_tick": a, "upper_tick": b, "liquidity": opt_liq}
+                    history.append({"elapsed_s": time.monotonic() - start_time,
+                                    "candidate_count": count + 1, "best_utility_usd": float(opt_utility),
+                                    "tick_lower": a, "tick_upper": b})
 
                 count += 1
 
+        self.last_run = {
+            "candidate_count": count,
+            "search_space_size": max_width * (max_width + 1) // 2,
+            "history": history,
+            "time_limit_s": time_constrain,
+            "elapsed_s": time.monotonic() - start_time,
+            "truncated": truncated,
+            "timed_out": timed_out,
+            "status": "candidate_cap" if truncated else "time_limit" if timed_out else "completed",
+            "best_utility": best_utility,
+        }
         if truncated:
             print(f"[combinatorial] max_number_pos={max_number_pos} reached at "
                   f"width {width}/{max_width}; wider positions skipped "
@@ -118,4 +134,8 @@ class CombinatorialOptimizer:
             print(f"[combinatorial] time_constrain={time_constrain} seconds reached; "
                   "returning the best position evaluated so far.", file=sys.stderr)
 
+        if best["lower_tick"] is None:
+            best = {"lower_tick": (start_tick // ts) * ts,
+                    "upper_tick": ((start_tick // ts) + 1) * ts,
+                    "liquidity": 0}
         return best
