@@ -41,13 +41,13 @@ class Utility:
         position = Position(self.liq, lower, upper)
         return self.positions_utility(position)
 
-    def positions_utility(self, position: Position | list[Position]):
-        return self._evaluate_position(position, breakdown=False)
+    def positions_utility(self, position: Position | list[Position], *, psi: float = 1.0):
+        return self._evaluate_position(position, breakdown=False, psi=psi)
 
-    def positions_utility_components(self, position: Position | list[Position]) -> dict:
-        return self._evaluate_position(position, breakdown=True)
+    def positions_utility_components(self, position: Position | list[Position], *, psi: float = 1.0) -> dict:
+        return self._evaluate_position(position, breakdown=True, psi=psi)
 
-    def _evaluate_position(self, position: Position | list[Position], breakdown: bool):
+    def _evaluate_position(self, position: Position | list[Position], breakdown: bool, *, psi: float = 1.0):
         positions = [position] if type(position) is Position else position
 
         init_amt0, init_amt1 = 0, 0
@@ -57,7 +57,7 @@ class Utility:
             init_amt1 += pos_amt1
         init_value = init_amt0 * self.price0 + init_amt1 * self.price1
 
-        sim_max = self.swap.simulate(positions, diagnostics=True)
+        sim_max = self.swap.simulate(positions, diagnostics=True, psi=psi)
 
         # Avoid round-tripping the Q96 price through binary64 before valuation.
         raw = sim_max["raw_diagnostics"]["sqrtPriceX96"]
@@ -121,17 +121,17 @@ class Utility:
           computing the optimal liquidity per candidate tick directly (fast).
 
         The optimizers only choose the position. The reported utility is always
-        computed the same way afterward, via swap simulation (positionpositions_utility),
+        computed the same way afterward, via swap simulation (positions_utility),
         so results are comparable regardless of which optimizer was used.
 
         Args:
             budget: Maximum amount to use for liquidity provision.
             method: "combinatorial" (default) or "analytical".
             opt_func: Search function from search.py (combinatorial method only).
-            **func_args: Extra args forwarded to opt_func (combinatorial method only).
+            **func_args: Search options for combinatorial; psi for analytical.
 
         Returns:
-            Dictionary with optimal parameters (lower_tick, upper_tick, liquidity, utility).
+            List of Position objects; evaluate with the same psi explicitly for analytical runs.
         """
         if method in ("combinatorial", "combinatory", "numerical"):
             position = self._optimize_combinatorial(budget, opt_func, **func_args)
@@ -145,7 +145,7 @@ class Utility:
                 liq = position["liquidity"],
                 lower_tick = position["lower_tick"],
                 upper_tick = position["upper_tick"],
-            ) for position in self._optimize_analytical(budget)]
+            ) for position in self._optimize_analytical(budget, **func_args)]
         else:
             raise ValueError(
                 f"Unknown optimization method {method!r}; "
@@ -168,7 +168,7 @@ class Utility:
         self.last_optimizer_metadata = engine.last_run
         return best
 
-    def _optimize_analytical(self, budget):
+    def _optimize_analytical(self, budget, *, psi: float = 1.0):
         """
         Closed-form optimizer (Lemmas 5.1 / 5.2), ported from the MATLAB code.
 
@@ -177,7 +177,7 @@ class Utility:
         """
         from optimization.analytical import AnalyticalOptimizer
 
-        engine = AnalyticalOptimizer(self.swap, self.price0, self.price1)
+        engine = AnalyticalOptimizer(self.swap, self.price0, self.price1, psi=psi)
         result = engine.optimize(budget)
         self.last_analytical_metadata = engine.last_run
         return result

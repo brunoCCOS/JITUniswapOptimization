@@ -83,7 +83,7 @@ class Swap:
         amount_out = (1 / current_sqrtP - 1 / future_sqrtP) * L
         return remaining_in, future_sqrtP, next_tick, amount_out, feeAmount
 
-    def simulate(self, position: list[Position] | Position, *, exact_output=False, amount_out=None, diagnostics=False) -> dict:
+    def simulate(self, position: list[Position] | Position, *, exact_output=False, amount_out=None, diagnostics=False, psi=1.0) -> dict:
         """Experimental integer evaluator with optional exact-output and raw diagnostics.
 
         Keeps the historical dictionary return contract. The library State API
@@ -91,7 +91,11 @@ class Swap:
         hence exact parity with chain data is NOT guaranteed at conversion.
         """
         from decimal import Decimal, ROUND_FLOOR
-        from math import isqrt
+        from math import isqrt, isfinite, isclose
+        psi = float(psi)
+        if not isfinite(psi) or not 0 < psi <= 1:
+            raise ValueError("psi must satisfy 0 < psi <= 1")
+        proportional = isclose(psi, 1.0)
 
         Q = 1 << 96
         DEN = 1_000_000
@@ -207,8 +211,20 @@ class Swap:
             if not exact_output and net+step_fee>remaining: raise ArithmeticError('step exceeds input')
             if exact_output and step_out>remaining: raise ArithmeticError('step exceeds output target')
             if nxt==p and step_out==0: raise RuntimeError('no price movement')
-            fee_jit+=step_fee*lj//L
-            fee_passive+=step_fee-step_fee*lj//L
+            if proportional:
+                step_jit_fee = step_fee*lj//L
+            elif lj == 0:
+                step_jit_fee = 0
+            elif lp == 0:
+                step_jit_fee = step_fee
+            else:
+                from decimal import localcontext
+                with localcontext() as ctx:
+                    ctx.prec = 90
+                    ratio = (Decimal(lj)/Decimal(lp)) ** Decimal(str(psi))
+                    step_jit_fee = int(Decimal(step_fee)*ratio/(1+ratio))
+            fee_jit += step_jit_fee
+            fee_passive += step_fee-step_jit_fee
             output+=step_out
             gross_input+=net+step_fee
             remaining-=step_out if exact_output else net+step_fee
