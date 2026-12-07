@@ -102,42 +102,40 @@ class AnalyticalOptimizer:
         # Reframe into canonical (downward) coordinates. px/py are the USD prices
         # of the input/output tokens; canon_sqrt maps a tick to its sqrt price in
         # the canonical frame (identity for a down swap, inverted for an up swap).
-        pool_sqrt = float(state.price_sqrt)
+        # Determine the active range in native Decimal coordinates, before
+        # inversion or conversion to float. At a downward boundary the swap
+        # enters the range below; upward it enters the range above.
+        native_sqrt = Decimal(str(state.price_sqrt))
+        def native_boundary(tick):
+            return self._get_tick_sqrt_price_from_tick_idx(
+                tick, tick_idx_offset, ts, dec0, dec1
+            )
+
+        start_tick = self._get_tick_idx_from_tick_sqrt_price(
+            native_sqrt, tick_idx_offset, ts, dec0, dec1
+        )
+        if not direction_up and native_sqrt == native_boundary(start_tick):
+            start_tick = self._move_tick_idx(start_tick, -1, ts)
+
         if direction_up:
-            
-            px, py = float(self.price1), float(self.price0)  # in=token1, out=token0
-            init_sqrt = 1.0 / pool_sqrt
-            canon_sqrt = lambda t: 1.0 / float(
-                self._get_tick_sqrt_price_from_tick_idx(t, state.tick_idx_offset, state.tick_space, dec0, dec1)
-            )
+            px, py = float(self.price1), float(self.price0)
+            init_sqrt = Decimal(1) / native_sqrt
+            canon_sqrt = lambda t: Decimal(1) / native_boundary(t)
             canon_tick_idx = lambda p: self._get_tick_idx_from_tick_sqrt_price(
-                1 / p, state.tick_idx_offset, state.tick_space, dec0, dec1
+                Decimal(1) / p, tick_idx_offset, ts, dec0, dec1
             )
-            canon_get_next_tick_idx = lambda t: self._move_tick_idx(t, 1, state.tick_space)
+            canon_get_next_tick_idx = lambda t: self._move_tick_idx(t, 1, ts)
         else:
-            px, py = float(self.price0), float(self.price1)  # in=token0, out=token1
-            init_sqrt = pool_sqrt
-            canon_sqrt = lambda t: float(
-                self._get_tick_sqrt_price_from_tick_idx(t, state.tick_idx_offset, state.tick_space, dec0, dec1)
-            )
+            px, py = float(self.price0), float(self.price1)
+            init_sqrt = native_sqrt
+            canon_sqrt = native_boundary
             canon_tick_idx = lambda p: self._get_tick_idx_from_tick_sqrt_price(
-                p, state.tick_idx_offset, state.tick_space, dec0, dec1
+                p, tick_idx_offset, ts, dec0, dec1
             )
-            canon_get_next_tick_idx = lambda t: self._move_tick_idx(t, -1, state.tick_space)
+            canon_get_next_tick_idx = lambda t: self._move_tick_idx(t, -1, ts)
 
         if not math.isclose(self.psi, 1.0):
-            # The proof requires containment even at L=0. Check capacity in
-            # native Decimal coordinates before the legacy counterfactual walk.
-            native_sqrt = Decimal(str(state.price_sqrt))
-            lo = self._get_tick_idx_from_tick_sqrt_price(
-                native_sqrt, tick_idx_offset, ts, dec0, dec1
-            )
-            def native_boundary(tick):
-                return self._get_tick_sqrt_price_from_tick_idx(
-                    tick, tick_idx_offset, ts, dec0, dec1
-                )
-            if not direction_up and native_sqrt == native_boundary(lo):
-                lo = self._move_tick_idx(lo, -1, ts)
+            lo = start_tick
             hi = self._move_tick_idx(lo, 1, ts)
             passive = Decimal(str(state.passive_dict.get(lo, 0)))
             net = Decimal(str(self.swap.amount_in)) * (1 - Decimal(str(state.fee_rate)))
@@ -149,19 +147,6 @@ class AnalyticalOptimizer:
                                       init_sqrt, canon_sqrt)
             return self._solve(params, F, budget, px)
 
-        start_tick = canon_tick_idx(init_sqrt)
-
-        # The canonical frame is always a "down" (zeroForOne) swap. If the
-        # current price sits exactly on the range's lower tick boundary,
-        # Uniswap's actual active range is the one BELOW (q = t_{m_bar+1} in
-        # the paper), not [start_tick, start_tick+ts) -- that range would have
-        # zero width between its own lower bound and the price, which makes
-        # delta_inv_sqrt_part_range == 0 (ZeroDivisionError in _precompute).
-        # An upward swap starts *above* an exact tick boundary; only the
-        # downward direction starts in the range immediately below it.
-        if not direction_up and float(canon_sqrt(start_tick)) == float(init_sqrt):
-            start_tick = self._move_tick_idx(start_tick, -1, ts)
-
         # simulate_swap must be fed the same net (fee-stripped) amount that
         # _precompute uses (Delta_x / F) -- feeding it the gross amount makes
         # it walk one range too far, adding a trailing zero-trade range whose
@@ -170,7 +155,8 @@ class AnalyticalOptimizer:
         no_jit_result = self.simulate_swap(
             Decimal(init_sqrt), state.passive_dict,
             {}, net_amount, tick_idx_offset, ts, dec0, dec1,
-            canon_sqrt, canon_tick_idx, canon_get_next_tick_idx, direction_up
+            canon_sqrt, canon_tick_idx, canon_get_next_tick_idx, direction_up,
+            start_tick=start_tick
         )
         if no_jit_result is None:
             raise ValueError("KH: no-JIT counterfactual exhausted initialized passive-liquidity coverage")
@@ -218,14 +204,15 @@ class AnalyticalOptimizer:
     def simulate_swap(
         cls, pool_sqrt_price: Decimal, passive_dict, positions, 
         amount_in, tick_idx_offset, tick_space, dec0, dec1, 
-        canon_sqrt, canon_tick_idx, canon_get_next_tick_idx, direction_up
+        canon_sqrt, canon_tick_idx, canon_get_next_tick_idx, direction_up,
+        *, start_tick=None
     ) -> None | tuple[float, tuple[int, int], float]:
         pool_sqrt_price = Decimal(pool_sqrt_price)
         rem = Decimal(amount_in)
 
         # key  = lower tick of the range we are in (key of passive_dict)
         # exit = tick where the swap leaves that range (down: key, up: key + ts)
-        key = canon_tick_idx(pool_sqrt_price)
+        key = start_tick if start_tick is not None else canon_tick_idx(pool_sqrt_price)
         upper_tick_sqrt = pool_sqrt_price
         exit_tick = lambda k: move_tick_idx(k, 1, tick_space=tick_space) if direction_up else k
 
@@ -255,8 +242,8 @@ class AnalyticalOptimizer:
             consumed = K * (Decimal(1) / lower_tick_sqrt - Decimal(1) / upper_tick_sqrt)
             if rem <= consumed:
                 final_pool_sqrt_price = upper_tick_sqrt / (Decimal(1) + Decimal(rem) * upper_tick_sqrt / K)
-                final_tick_lower_idx = canon_tick_idx(final_pool_sqrt_price)
-                final_tick_upper_idx = canon_get_next_tick_idx(final_tick_lower_idx)
+                final_tick_lower_idx = key
+                final_tick_upper_idx = move_tick_idx(key, 1, tick_space=tick_space)
                 return final_pool_sqrt_price, (final_tick_lower_idx, final_tick_upper_idx), 0
             rem -= consumed
 
@@ -288,24 +275,26 @@ class AnalyticalOptimizer:
     def _precompute(self, ranges, Delta_x, budget_dollars, px, py, F, init_sqrt_price, canon_sqrt) -> list[TickParams]:        
         net_total = Delta_x / F     # TODO: Ask what we should do regarding the net_total. Should we ignore the fees here? If so, we will likely need to also update the combinatorial method. 
 
-        init_sqrt_price = float(init_sqrt_price)
+        init_sqrt_price = Decimal(init_sqrt_price)
 
         out: list[TickParams] = []
         for j, (lower_idx, upper_idx) in enumerate(ranges):
             # lower_sqrt, upper_sqrt = float(sqrt_price_from_tick(lower_idx, dec0, dec1)), float(sqrt_price_from_tick(upper_idx, dec0, dec1))
             # lower, upper = math.pow(lower_sqrt, 2), math.pow(upper_sqrt, 2)
-            a, b = canon_sqrt(lower_idx), canon_sqrt(upper_idx)
-            lower_sqrt, upper_sqrt = min(a, b), max(a, b)
+            a, b = Decimal(canon_sqrt(lower_idx)), Decimal(canon_sqrt(upper_idx))
+            lo, hi = min(a, b), max(a, b)
+            entry = min(init_sqrt_price, hi)
+            lower_sqrt, upper_sqrt = float(lo), float(hi)
             lower, upper = lower_sqrt ** 2, upper_sqrt ** 2
-
-            q_hat_sqrt = min(init_sqrt_price, upper_sqrt) # TODO: Check if this will change depending on the swap direction 
+            q_hat_sqrt = float(entry)
             q_hat = q_hat_sqrt ** 2
 
-            delta_inv_sqrt_full_range = (1/lower_sqrt - 1/upper_sqrt)
-            delta_inv_sqrt_part_range = (1/lower_sqrt - 1/q_hat_sqrt)
-
-            delta_sqrt_full_range = (upper_sqrt - lower_sqrt)
-            delta_sqrt_part_range = (q_hat_sqrt - lower_sqrt)
+            # Subtract in Decimal before converting to binary64, so a genuine
+            # narrow positive slice is not rounded to a zero-width range.
+            delta_inv_sqrt_full_range = float((hi - lo) / (lo * hi))
+            delta_inv_sqrt_part_range = float((entry - lo) / (lo * entry))
+            delta_sqrt_full_range = float(hi - lo)
+            delta_sqrt_part_range = float(entry - lo)
 
             P = float(self.swap.state.passive_dict.get(lower_idx, 0.0))
 
