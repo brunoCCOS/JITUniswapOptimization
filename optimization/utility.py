@@ -168,7 +168,7 @@ class Utility:
         self.last_optimizer_metadata = engine.last_run
         return best
 
-    def _optimize_analytical(self, budget, *, psi: float = 1.0):
+    def _optimize_analytical(self, budget, *, psi: float = 1.0, eta: float = 1e-4):
         """
         Closed-form optimizer (Lemmas 5.1 / 5.2), ported from the MATLAB code.
 
@@ -177,7 +177,7 @@ class Utility:
         """
         from optimization.analytical import AnalyticalOptimizer
 
-        engine = AnalyticalOptimizer(self.swap, self.price0, self.price1, psi=psi)
+        engine = AnalyticalOptimizer(self.swap, self.price0, self.price1, psi=psi, eta=eta)
         result = engine.optimize(budget)
         self.last_analytical_metadata = engine.last_run
         return result

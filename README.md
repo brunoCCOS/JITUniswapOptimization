@@ -10,6 +10,8 @@ This library optimizes the one decision the JIT LP makes: **which tick range to 
 
 ## Architecture
 
+For concave fee sharing (`0 < psi < 1`), see the [proof-to-code mapping](docs/concave-proof.md), including the full-position capital weights `theta`, numerical limitations, and regression tests.
+
 Two optimizers, same interface:
 
 **Analytical** (`optimization/analytical.py`) — closed-form solution derived from mathematical lemmas (ported from MATLAB). Converts the problem to a canonical coordinate frame, enumerates candidate tick ranges between the current price and the no-JIT final price, and applies per-range lemmas that produce an exact optimal liquidity without simulation. Fast.

@@ -6,8 +6,17 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=2.2.6",
+    "scipy>=1.13",
 ]
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["optimization*", "uniswap_utils*"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[tool.pytest.ini_options]
+testpaths = ["test.py", "tests"]
+python_files = ["test.py", "test_*.py", "*_test.py"]
+pythonpath = ["."]

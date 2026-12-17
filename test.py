@@ -1,4 +1,5 @@
 from decimal import Decimal
+import math
 from uniswap_utils.position import Position
 from uniswap_utils.swap import Swap
 from uniswap_utils.state import State
@@ -35,22 +36,20 @@ def test_position_calculation():
     position = Position(liquidity, lower_tick, upper_tick)
     token0, token1 = position.tokens(current_sqrtP, dec0, dec1)
 
-    expected_token0 = float(liquidity * ((Decimal("1") / current_sqrtP) - (Decimal("1") / sqrtP_upper)))
-    expected_token1 = float(liquidity * (current_sqrtP - sqrtP_lower))
+    expected_token0 = liquidity * (Decimal(1) / current_sqrtP - Decimal(1) / sqrtP_upper)
+    expected_token1 = liquidity * (current_sqrtP - sqrtP_lower)
 
-    assert abs(token0 - expected_token0) < 1e-5, f"token0: {token0} != {expected_token0}"
-    assert abs(token1 - expected_token1) < 1e-5, f"token1: {token1} != {expected_token1}"
+    assert abs(token0 - expected_token0) < Decimal("1e-5"), f"token0: {token0} != {expected_token0}"
+    assert abs(token1 - expected_token1) < Decimal("1e-5"), f"token1: {token1} != {expected_token1}"
 
 
 def test_swap_simulation_simple():
-    """Simple single-range swap: no tick crossing, no JIT. Checks fee accounting.
-    Note: output_amount is always 0.0 (not computed — optimizer only needs fees/final price).
-    """
+    """Single-range swap: independently check output inventory and fee accounting."""
     amount_in = 100
     dec0, dec1 = 18, 18
     passive_liq = {-10: Decimal("10000000"), 0: Decimal("10000000")}
     state = State(
-        price=1.00001,
+        price_sqrt=Decimal("1.00001"),
         passive_dict=passive_liq,
         tick_space=10,
         fee_rate=Decimal("0.003"),
@@ -61,7 +60,10 @@ def test_swap_simulation_simple():
     result = swap.simulate(Position(0, 0, 10))
 
     expected_fee = amount_in * 0.003  # 0.3
-    assert result["output_amount"] == 0.0, "output_amount is not computed (optimizer doesn't need it)"
+    initial = float(state.price_sqrt)
+    expected_final = 1 / (1/initial + amount_in*.997/10_000_000)
+    expected_output = 10_000_000*(initial-expected_final)
+    assert math.isclose(result["output_amount"], expected_output, rel_tol=1e-10)
     assert abs(result["fees_passive_lp"] - expected_fee) < 0.01, \
         f"passive fees {result['fees_passive_lp']:.4f} not near {expected_fee}"
     assert result["fees_jit_lp"] == 0.0, f"expected 0 jit fees, got {result['fees_jit_lp']}"
@@ -77,7 +79,7 @@ def test_swap_simulation_crossing():
     # passive at tick 0 and tick 20; JIT covers [0, 20)
     passive_liq = {0: 500_000, 20: 1_000_000}
     state = State(
-        price=1.0,
+        price_sqrt=Decimal(1),
         passive_dict=passive_liq,
         tick_space=20,
         fee_rate=Decimal("0.003"),
@@ -90,9 +92,11 @@ def test_swap_simulation_crossing():
     # At tick [0,20): total L=1e6 (500k passive + 500k JIT).
     # First-range capacity ≈ 1e6 * 0.001 = 1000 net token1, gross ≈ 1003.
     # JIT gets half the first-range fee ≈ 1.5 token1.
-    # After tick 20: only 200k passive (position.to_dict gives nothing at tick 20).
+    # After tick 20: only 1e6 passive (position.to_dict gives nothing at tick 20).
     # Total fees_jit should be ≈ 1.5 (only from first range).
-    assert result["output_amount"] == 0.0, "output_amount not computed"
+    expected_final = 1 + amount_in*.997/1_000_000
+    expected_output = 1_000_000*(1-1/expected_final)
+    assert math.isclose(result["output_amount"], expected_output, rel_tol=1e-12)
     assert abs(result["fees_jit_lp"] - 1.5) < 0.1, \
         f"JIT fees {result['fees_jit_lp']:.4f} not near 1.5"
     assert abs(result["final_sqrt_price"] - 1.002) / 1.002 < 0.05, \
@@ -106,7 +110,7 @@ def test_swap_simulation_down():
     dec0, dec1 = 18, 18
     passive_liq = {-20: 1_000_000, 0: 1_000_000}
     state = State(
-        price=1.0,
+        price_sqrt=Decimal(1),
         passive_dict=passive_liq,
         tick_space=20,
         fee_rate=Decimal("0.003"),
@@ -125,15 +129,15 @@ def test_swap_simulation_down():
 
 def test_swap_thin_pool():
     """
-    Thin pool (USDC/USDT style, dec0=dec1=6): verifies Q96 handles ~8000-step
+    Thin pool (USDC/USDT style, dec0=dec1=6): verifies Q96 handles >2000-step
     simulations without stalling and produces a finite result.
     """
     dec0, dec1 = 6, 6
     passive_liq_lib = 8939.0
-    # Dense dict covering 2000 tick-ranges above current tick
-    passive_dict = {i * 10: passive_liq_lib for i in range(-100, 2000)}
+    # The input needs about 3185 ranges; 2000 exhausted coverage before completion.
+    passive_dict = {i * 10: passive_liq_lib for i in range(-100, 4000)}
     state = State(
-        price=1.0,
+        price_sqrt=Decimal(1),
         passive_dict=passive_dict,
         tick_space=10,
         fee_rate=500 / 1_000_000,
@@ -141,13 +145,16 @@ def test_swap_thin_pool():
         dec1=dec1,
     )
     swap = Swap(amount_in=35000.0, zeroForOne=False, state=state)
-    result = swap.simulate(Position(0, 0, 10))
+    result = swap.simulate(Position(0, 0, 10), diagnostics=True)
 
     # Should advance many ticks (thin liquidity → large price move)
     assert result["final_tick"] > 1000, \
         f"expected large tick advance, got final_tick={result['final_tick']}"
     assert result["fees_jit_lp"] == 0.0
     assert result["fees_passive_lp"] > 0
+    assert result['raw_diagnostics']['remaining_raw'] == 0
+    assert result['raw_diagnostics']['steps'] > 2000
+    assert math.isfinite(result['final_sqrt_price'])
 
 
 def test_swap_asymmetric_decimals():
@@ -161,7 +168,7 @@ def test_swap_asymmetric_decimals():
     dec0, dec1 = 6, 18
     passive_liq = {i * 10: 1_000_000.0 for i in range(-10, 20)}  # dense around tick 0
     state = State(
-        price=1e-6,      # lib_sqrt at tick 0: sqrt(1.0001^0) * 10^((6-18)/2) = 1e-6
+        price_sqrt=Decimal("1e-6"),
         passive_dict=passive_liq,
         tick_space=10,
         fee_rate=500 / 1_000_000,
@@ -184,8 +191,8 @@ def test_swap_asymmetric_decimals():
 
 def _decimal_simulate(swap, position):
     """
-    Reference implementation using the original Decimal arithmetic.
-    Mirrors the old simulate() logic exactly so we can regression-test the Q96 rewrite.
+    Independent Decimal reference for the current gross-input fee convention.
+    It computes the same AMM equations without using the Q96 implementation.
     """
     from decimal import Decimal, getcontext
     from uniswap_utils.utils import (
@@ -195,8 +202,8 @@ def _decimal_simulate(swap, position):
     getcontext().prec = 28
 
     state = swap.state
-    remaining = Decimal(swap.amount_in)
-    current_sqrt = Decimal(state.price_sqrt)
+    remaining = Decimal(str(swap.amount_in))
+    current_sqrt = Decimal(str(state.price_sqrt))
     current_tick = tick_from_sqrt_price(current_sqrt, state.dec0, state.dec1)
     jit_liq = position.to_dict(state.tick_space)
     fee_rate = Decimal(state.fee_rate)
@@ -213,34 +220,34 @@ def _decimal_simulate(swap, position):
         )
         if L == 0:
             break
-        gross_in = remaining / (1 + fee_rate)
+        net_in = remaining * (1 - fee_rate)
         if not swap.zeroForOne:
             available = L * (target_sqrt - current_sqrt)
-            if available > gross_in:
-                actual = gross_in
-                fee = remaining - gross_in
+            if available > net_in:
+                actual = net_in
+                fee = remaining - net_in
                 current_sqrt = current_sqrt + actual / L
                 current_tick = tick_from_sqrt_price(current_sqrt, state.dec0, state.dec1)
                 remaining = Decimal(0)
             else:
                 actual = available
-                fee = actual * fee_rate
-                remaining -= actual * (1 + fee_rate)
+                fee = actual * fee_rate / (1-fee_rate)
+                remaining -= actual / (1-fee_rate)
                 current_sqrt = target_sqrt
                 current_tick = boundary_tick
         else:
             available = L * (1 / target_sqrt - 1 / current_sqrt)
-            if available > gross_in:
-                actual = gross_in
-                fee = remaining - gross_in
+            if available > net_in:
+                actual = net_in
+                fee = remaining - net_in
                 inv_new = 1 / current_sqrt + actual / L
                 current_sqrt = 1 / inv_new
                 current_tick = tick_from_sqrt_price(current_sqrt, state.dec0, state.dec1)
                 remaining = Decimal(0)
             else:
                 actual = available
-                fee = actual * fee_rate
-                remaining -= actual * (1 + fee_rate)
+                fee = actual * fee_rate / (1-fee_rate)
+                remaining -= actual / (1-fee_rate)
                 current_sqrt = target_sqrt
                 current_tick = boundary_tick - 2
         fees_passive += liq_P / L * fee
@@ -256,7 +263,7 @@ def _decimal_simulate(swap, position):
 
 def test_q96_vs_decimal_regression():
     """
-    Q96 simulate() must agree with the original Decimal reference on key outputs:
+    Q96 simulate() must agree with the independent Decimal reference on key outputs:
     final_sqrt_price and fees_jit_lp within 0.05% relative tolerance.
     Covers up-swap, down-swap, and equal/asymmetric decimals.
     """
@@ -294,7 +301,7 @@ def test_q96_vs_decimal_regression():
 
     for desc, amount_in, zeroForOne, price, passive_dict, position, dec0, dec1, ts, fee_rate in cases:
         state = State(
-            price=price, passive_dict=passive_dict, tick_space=ts,
+            price_sqrt=Decimal(str(price)), passive_dict=passive_dict, tick_space=ts,
             fee_rate=Decimal(str(fee_rate)), dec0=dec0, dec1=dec1,
         )
         swap = Swap(amount_in, zeroForOne, state)
@@ -321,7 +328,7 @@ def test_optimization():
     dec0, dec1 = 18, 18
     passive_liq = {0: 700_000.0, 20: 1_500_000.0, 40: 700_000}
     state = State(
-        price=1.0,
+        price_sqrt=Decimal(1),
         passive_dict=passive_liq,
         tick_space=20,
         fee_rate=Decimal("0.003"),
@@ -330,10 +337,11 @@ def test_optimization():
     )
     swap = Swap(2000, zeroForOne=False, state=state)
     utility = Utility(swap, price0=1.0, price1=1.0)
-    result = utility.optimize(1000.0, method="combinatorial", opt_func=ternary_search_max, epsilon=1e-6)
-
-    assert result.get("lower_tick") is not None, "optimizer returned no position"
-    assert result["utility"] > 0, f"expected positive utility, got {result['utility']}"
+    positions = utility.optimize(1000.0, method="combinatorial", opt_func=ternary_search_max, epsilon=1e-6)
+    assert len(positions) == 1 and positions[0].lower_tick is not None
+    components = utility.positions_utility_components(positions)
+    assert components['utility_usd'] > 0
+    assert components['initial_value_usd'] <= 1000.0*(1+1e-12)
 
 
 if __name__ == "__main__":
