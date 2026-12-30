@@ -85,6 +85,22 @@ def Gamma_inv(target, psi, branch):
         return 1.
     f = lambda logx: Gamma(np.exp(logx), psi)-target
     if branch == '-':
+        if f(-690.) < 0:
+            # Lemma 4 still gives a positive inverse, but it can lie below
+            # the former bracket (or below binary64's positive domain).
+            logtarget = np.log(target)
+            def log_residual(t):
+                soft = np.logaddexp(0., psi*t)
+                log_share = psi*t-soft
+                log_marginal_share = (np.log(psi)+(psi-1)*t
+                                      + np.logaddexp(0., t)-2*soft)
+                return np.logaddexp(log_share, log_marginal_share)-logtarget
+            lo = -1380.
+            while log_residual(lo) < 0:
+                lo *= 2
+            logx = brentq(log_residual, lo, -690., xtol=1e-13)
+            with np.errstate(under='ignore'):
+                return np.exp(logx)  # rounds to zero only if unrepresentable
         return np.exp(brentq(f, -690., 0., xtol=1e-13))
     if target >= 1:
         return np.inf
@@ -95,9 +111,18 @@ def Gamma_inv(target, psi, branch):
 
 
 def _terminal_derivative(x, c, R, alpha, psi):
-    """Lemma 1: u'(x), also evaluated in a vector over the bracketing grid."""
-    return (alpha*psi*x**(psi-1)/(1+x**psi)**2
-            + 1/(1+x)**2 - R*(1+c)/(1+x+c)**2)
+    """Lemma 1: u'(x); at zero use the right limit, not a finite epsilon."""
+    if np.isscalar(x) and x == 0:
+        return np.inf if alpha > 0 else 1-R/(1+c)
+    with np.errstate(divide='ignore'):
+        fees = alpha*psi*x**(psi-1)/(1+x**psi)**2 if alpha > 0 else 0.
+        return fees + 1/(1+x)**2 - R*(1+c)/(1+x+c)**2
+
+
+def _terminal_nubar(x, z, p, r):
+    """Result 3 remains finite at x=0: nubar(0,z)=0."""
+    c = p.c_scale[r]*z
+    return p.alpha*s(x, p.psi) + x/(1+x)*(1-p.R[r]*((1+x)/(1+x+c))**2)
 
 
 def terminal_parts(x, z, model, r):
@@ -105,7 +130,7 @@ def terminal_parts(x, z, model, r):
     p = as_problem(model)
     c, R = p.c_scale[r]*z, p.R[r]
     du = _terminal_derivative(x, c, R, p.alpha, p.psi)
-    nubar = p.alpha*s(x, p.psi) + x/(1+x)*(1-R*((1+x)/(1+x+c))**2)
+    nubar = _terminal_nubar(x, z, p, r)
     return u(x, p.alpha, p.psi, R, c), du, nubar
 
 
@@ -180,7 +205,7 @@ def inner(w, lam, model, r, up):
     if z <= 0:
         return None
     xr, mu = terminal(z, lam, p, r)
-    return InnerState(np.r_[crossed, xr], z, mu, terminal_parts(xr, z, p, r)[2])
+    return InnerState(np.r_[crossed, xr], z, mu, _terminal_nubar(xr, z, p, r))
 
 
 def _budget_states(w, model, r, up):
