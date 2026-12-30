@@ -19,6 +19,10 @@ objective from the simulation-based utility used by the combinatorial optimizer
 model's own terms but need not produce identical numbers.
 """
 
+from optimization.utility import (
+    check_search_deadline, count_search_evaluation, set_search_space,
+    resolve_search_units,
+)
 import math
 from dataclasses import dataclass
 from decimal import Decimal
@@ -64,8 +68,12 @@ class AnalyticalOptimizer(ProportionalSolver, SingleRangeSolver):
         if not math.isfinite(budget) or budget < 0:
             raise ValueError("budget must be finite and nonnegative")
         if budget == 0 or float(self.swap.amount_in) == 0:
+            set_search_space(1, "no_liquidity_decision")
+            count_search_evaluation()
+            resolve_search_units()
             self.last_run = {"selection_model": "KH_closed_form", "analytical_selection_utility_usd": 0.0, "analytical_score_status": "zero_budget_or_amount", "candidate_pairs": 0}
             return self._empty()
+        check_search_deadline()
         state = self.swap.state
         ts = state.tick_space
         tick_idx_offset = state.tick_idx_offset
@@ -201,6 +209,7 @@ class AnalyticalOptimizer(ProportionalSolver, SingleRangeSolver):
         max_tick_idx_non_empty_liquidity = max(non_zero_liquidity_tick_idxs)
 
         while rem > 0:
+            check_search_deadline()
             lower_tick_sqrt = Decimal(canon_sqrt(exit_tick(key)))
             K = Decimal(passive_dict.get(key, 0) + positions.get(key, 0))
 
@@ -255,6 +264,7 @@ class AnalyticalOptimizer(ProportionalSolver, SingleRangeSolver):
 
         out: list[TickParams] = []
         for j, (lower_idx, upper_idx) in enumerate(ranges):
+            check_search_deadline()
             # lower_sqrt, upper_sqrt = float(sqrt_price_from_tick(lower_idx, dec0, dec1)), float(sqrt_price_from_tick(upper_idx, dec0, dec1))
             # lower, upper = math.pow(lower_sqrt, 2), math.pow(upper_sqrt, 2)
             a, b = Decimal(canon_sqrt(lower_idx)), Decimal(canon_sqrt(upper_idx))

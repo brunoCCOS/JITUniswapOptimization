@@ -1,4 +1,5 @@
 """Convert native full-tick positions to the canonical model of Remark 1."""
+from optimization.utility import check_search_deadline, set_search_geometry
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -25,6 +26,7 @@ class AtomicRange:
 def build_problem(optimizer, start_tick, ts, direction_up, init_sqrt, canon_sqrt,
                   px, py, F, budget):
     """Setting: geometry uses the traversed slice, capital uses the full ticks."""
+    check_search_deadline()
     state = optimizer.swap.state
     if not state.passive_dict:
         raise ValueError('No initialized liquidity coverage')
@@ -33,6 +35,7 @@ def build_problem(optimizer, start_tick, ts, direction_up, init_sqrt, canon_sqrt
     rows, remaining = [], float(optimizer.swap.amount_in)/F
     tick = start_tick
     while tick <= edge if direction_up else tick >= edge:
+        check_search_deadline()
         upper_tick = tick+ts
         lower, upper = sorted((Decimal(canon_sqrt(tick)), Decimal(canon_sqrt(upper_tick))))
         entry = min(upper, init_sqrt)
@@ -70,6 +73,7 @@ def solve_multirange(optimizer, start_tick, ts, direction_up, init_sqrt, canon_s
                      px, py, F, budget):
     problem, rows = build_problem(optimizer, start_tick, ts, direction_up, init_sqrt,
                                   canon_sqrt, px, py, F, budget)
+    set_search_geometry(rows, px)
     solution = solve_jit(problem)
     state = optimizer.swap.state
     scale = Decimal(10)**(Decimal(state.dec0+state.dec1)/2)

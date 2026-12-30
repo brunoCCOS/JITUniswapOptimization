@@ -1,3 +1,7 @@
+from optimization.utility import (
+    check_search_deadline, count_search_evaluation, set_search_space,
+    resolve_search_units, _active_search,
+)
 import math
 from decimal import Decimal
 
@@ -6,8 +10,13 @@ class SingleRangeSolver:
         if len(params) != 1:
             raise NotImplementedError("psi < 1: multi-range optimization is not implemented")
         p = params[0]
+        set_search_space(1, "single_range_decision")
         x = self._concave_optimal_x(p.C / p.P, p.R, F - 1, self.psi,
                                     p.L_max_budget_dollars / p.P)
+        search = _active_search.get()
+        if search is not None and search.candidates_evaluated == 0:
+            count_search_evaluation()  # a closed-form decision without a score comparison
+        resolve_search_units()
         liquidity = min(p.L_max_budget_dollars, p.P * x)
         # The continuous optimum can be smaller than one raw liquidity unit.
         # Do not value an unmintable position as a positive token inventory.
@@ -46,6 +55,7 @@ class SingleRangeSolver:
         log_scale = (math.log(alpha) + math.log(psi))/2
 
         def signs(t):
+            check_search_deadline()
             x = math.exp(t)
             y = 1+x
             logk = logK - 2*math.log1p(c/y)
@@ -100,6 +110,8 @@ class SingleRangeSolver:
             share = math.exp(-max(-z, 0))/(1+math.exp(-abs(z)))
             # Combine the inventory terms before adding fees.
             inventory = (x/(1+x))*((1-R) + R*(c/(1+x+c)))
-            return alpha*share + inventory
+            score = alpha*share + inventory
+            count_search_evaluation()
+            return score
         return local if utility(local) > utility(x_B) else x_B
 

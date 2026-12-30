@@ -8,6 +8,10 @@ instance, exposes `utility_liq`/`set_ticks` for the optimizers to score
 candidate positions, and converts prices between USD and pool-native units.
 """
 
+import math
+import time
+from contextvars import ContextVar
+
 from decimal import Decimal
 from uniswap_utils.swap import Swap
 from uniswap_utils.position import Position
@@ -34,8 +38,15 @@ class Utility:
         self.liq = liq
 
     def utility_liq(self, liq):
+        check_search_deadline()
         position = Position(liq, self.lower_tick, self.upper_tick)
-        return self.positions_utility(position)
+        score = self.positions_utility(position)
+        count_search_evaluation()
+        record_search_candidate([{
+            "lower_tick": self.lower_tick, "upper_tick": self.upper_tick,
+            "liquidity": liq,
+        }], score)
+        return score
 
     def utility_tick(self, lower,upper):
         position = Position(self.liq, lower, upper)
@@ -82,7 +93,7 @@ class Utility:
         )
 
         utility_max = price_impact + fees
-        
+
         if not breakdown:
             return utility_max
         # Raw sqrtPriceX96 and integer tick are essential to replay the outcome.
@@ -154,6 +165,48 @@ class Utility:
 
         return positions
 
+    def optimize_with_history(self, budget, max_deadline, method="analytical", psi=1.0):
+        """Choose allocations under one deadline; simulation for reporting is later."""
+        history = SearchHistory(self, budget, max_deadline)
+        token = _active_search.set(history)
+        status = "completed"
+        try:
+            if method == "analytical":
+                positions = self.optimize(budget, method=method, psi=psi)
+            elif method == "combinatorial":
+                positions = self.optimize(
+                    budget, method=method, time_constrain=None, max_number_pos=None
+                )
+            else:
+                raise ValueError("Unknown optimizer")
+            history.check_deadline()
+            history.record(
+                [
+                    {
+                        "lower_tick": p.lower_tick,
+                        "upper_tick": p.upper_tick,
+                        "liquidity": p.liq,
+                    }
+                    for p in positions
+                ],
+                None,
+            )
+        except SearchDeadlineReached:
+            status = "deadline"
+        finally:
+            _active_search.reset(token)
+        # Completion refers to this numerical algorithm, not a global certificate.
+        return {
+            "status": status,
+            "search_completed": status == "completed",
+            "optimality_certified": False,
+            "history": history.records,
+            "candidates_evaluated": history.candidates_evaluated,
+            "search_space_size": history.search_space_size,
+            "search_units_resolved": history.search_units_resolved,
+            "search_space_unit": history.search_space_unit,
+        }
+
     def _optimize_combinatorial(self, budget, opt_func, **func_args):
         """
         Brute-force optimizer (tick-range search + liquidity line search).
@@ -181,3 +234,162 @@ class Utility:
         result = engine.optimize(budget)
         self.last_analytical_metadata = engine.last_run
         return result
+
+
+class SearchDeadlineReached(Exception):
+    """Internal signal used to return the last feasible allocation."""
+
+
+_active_search = ContextVar("active_search", default=None)
+
+
+def check_search_deadline():
+    search = _active_search.get()
+    if search is not None:
+        search.check_deadline()
+
+
+def count_search_evaluation():
+    """Count a completed native allocation evaluation, not an offline simulation."""
+    search = _active_search.get()
+    if search is not None:
+        search.check_deadline()
+        search.candidates_evaluated += 1
+
+
+def set_search_space(size, unit):
+    search = _active_search.get()
+    if search is not None:
+        search.check_deadline()
+        search.search_space_size = int(size)
+        search.search_space_unit = unit
+
+
+def resolve_search_units(count=1):
+    """A unit is resolved by solving it or ruling it out analytically."""
+    search = _active_search.get()
+    if search is not None:
+        search.check_deadline()
+        search.search_units_resolved += count
+
+
+def record_search_candidate(positions, score):
+    search = _active_search.get()
+    if search is not None:
+        search.record(positions, score)
+
+
+def set_search_geometry(rows, price):
+    search = _active_search.get()
+    if search is not None:
+        search.rows = rows
+        search.price = price
+
+
+def record_model_candidate(candidate):
+    search = _active_search.get()
+    if search is None or candidate is None:
+        return
+    score = float(candidate["V"] * search.price)
+    if score <= search.best_score:
+        return
+    positions = [
+        {
+            "lower_tick": row.lower_tick,
+            "upper_tick": row.upper_tick,
+            "liquidity": row.passive * float(amount),
+        }
+        for row, amount in zip(search.rows, candidate["x"])
+    ]
+    search.record(positions, score)
+
+
+class SearchHistory:
+    """One cumulative clock and a list of feasible native-objective improvements."""
+
+    def __init__(self, utility, budget, max_deadline):
+        if not math.isfinite(max_deadline) or max_deadline <= 0:
+            raise ValueError("max_deadline must be positive and finite")
+        self.utility = utility
+        self.budget = budget
+        self.max_deadline = max_deadline
+        self.candidates_evaluated = 0
+        self.search_space_size = None
+        self.search_units_resolved = 0
+        self.search_space_unit = None
+        self.best_score = 0.0
+        self.rows = []
+        self.price = 1.0
+        self.records = [
+            {
+                "elapsed_s": 0.0,
+                "selection_score": 0.0,
+                "allocation": [],
+                "candidates_evaluated": 0,
+                "search_space_size": None,
+                "search_units_resolved": 0,
+                "search_space_unit": None,
+            }
+        ]
+        self.started = time.perf_counter()
+
+    def check_deadline(self):
+        if time.perf_counter() - self.started > self.max_deadline:
+            raise SearchDeadlineReached()
+
+    def record(self, positions, score):
+        self.check_deadline()
+        if score is not None:
+            score = float(score)
+            if not math.isfinite(score) or score <= self.best_score:
+                return
+        elif len(self.records) > 1:
+            return
+        state = self.utility.swap.state
+        scale = Decimal(10) ** (Decimal(state.dec0 + state.dec1) / 2)
+        allocation = []
+        for position in positions:
+            liquidity = float(position["liquidity"])
+            if not math.isfinite(liquidity) or liquidity < 0:
+                raise ValueError("Invalid candidate liquidity")
+            if Decimal(str(liquidity)) * scale >= 1:
+                allocation.append(
+                    {
+                        "lower_tick": int(position["lower_tick"]),
+                        "upper_tick": int(position["upper_tick"]),
+                        "liquidity": liquidity,
+                    }
+                )
+        if not allocation:
+            return
+        cost = sum(
+            float(
+                Position(p["liquidity"], p["lower_tick"], p["upper_tick"]).value(
+                    state.price_sqrt,
+                    self.utility.price0,
+                    self.utility.price1,
+                    state.dec0,
+                    state.dec1,
+                )
+            )
+            for p in allocation
+        )
+        if cost > self.budget * (1 + 1e-9):
+            return
+        self.check_deadline()
+        elapsed = time.perf_counter() - self.started
+        if elapsed > self.max_deadline:
+            raise SearchDeadlineReached()
+        self.records.append(
+            {
+                "elapsed_s": elapsed,
+                "selection_score": score,
+                "allocation": allocation,
+                "candidates_evaluated": self.candidates_evaluated,
+                "search_space_size": self.search_space_size,
+                "search_units_resolved": self.search_units_resolved,
+                "search_space_unit": self.search_space_unit,
+            }
+        )
+        if score is not None:
+            self.best_score = score

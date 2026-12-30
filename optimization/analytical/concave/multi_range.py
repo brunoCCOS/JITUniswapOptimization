@@ -4,9 +4,13 @@ Paper indices decrease along the trade; code indices increase from 0.
 Utility uses rho (Lemma 2), capital uses theta (Theorem 2). The scalar scans
 are numerical candidate searches, not a global certificate.
 """
+from optimization.utility import (
+    check_search_deadline, record_model_candidate, count_search_evaluation,
+    set_search_space, resolve_search_units,
+)
 from dataclasses import dataclass
 from functools import lru_cache
-from itertools import combinations
+from itertools import combinations, chain
 
 import numpy as np
 from scipy.optimize import brentq, differential_evolution
@@ -70,7 +74,9 @@ def value(x, model):
     for r, capacity in enumerate(p.capacity):
         absorbed = capacity*(1+x[r])
         if z <= absorbed + 16*np.finfo(float).eps*max(z, absorbed):
-            return total + z*u(x[r], p.alpha, p.psi, p.R[r], p.c_scale[r]*z), r, z
+            score = total + z*u(x[r], p.alpha, p.psi, p.R[r], p.c_scale[r]*z)
+            count_search_evaluation()
+            return score, r, z
         total += capacity*(p.alpha*(1+x[r])*s(x[r], p.psi) + (1-p.rho[r])*x[r])
         z -= absorbed
     raise ValueError('Trade not absorbed by the supplied ranges')
@@ -152,6 +158,7 @@ def terminal(z, lam, model, r):
     strictly below that upper endpoint. Derivative roots replace the noisy
     minimize_scalar call that previously caused feasible candidates to be lost.
     """
+    check_search_deadline()
     p = as_problem(model)
     xmin = max(z/p.capacity[r]-1, 0.)
     xmax = max(xmin, p.budget/p.cost_weights[r])
@@ -192,6 +199,7 @@ class InnerState:
 
 def inner(w, lam, model, r, up):
     """Theorem 2(c), then terminal condition 2(b) and Result 3."""
+    check_search_deadline()
     p = as_problem(model)
     targets = (w-1+p.rho[:r]+lam*p.theta[:r])/p.alpha
     if np.any(targets < (1+p.psi)/2-1e-12):
@@ -210,10 +218,12 @@ def inner(w, lam, model, r, up):
 
 def _budget_states(w, model, r, up):
     """Algorithm 2 Budget: roots and their already computed Inner states."""
+    check_search_deadline()
     p = as_problem(model)
     floor = max(0., np.max((1-w+p.alpha*(1+p.psi)/2-p.rho[:r])/p.theta[:r])) if r else 0.
     @lru_cache(maxsize=None)
     def evaluate(lam):
+        check_search_deadline()
         return inner(w, lam, p, r, up)
     def residual(lam):
         state = evaluate(lam)
@@ -252,6 +262,7 @@ def candidates_at(w, model, r, up):
 
 def _candidate(x, p, r, up=(), lam=0., mu=0., nubar=0.):
     """One feasibility gate; repair only roundoff in the last budget coordinate."""
+    check_search_deadline()
     x = np.array(x, copy=True)
     cost = p.cost(x)
     if cost > p.budget:
@@ -266,8 +277,10 @@ def _candidate(x, p, r, up=(), lam=0., mu=0., nubar=0.):
         return None
     if at_tick and lam is not None and mu > nubar+lam*p.theta[r]+1e-9:
         return None  # Theorem 2(b), bound at an exact final tick
-    return dict(V=float(v), x=x, r=r, up=up, lam=lam, mu=mu, nubar=nubar,
+    candidate = dict(V=float(v), x=x, r=r, up=up, lam=lam, mu=mu, nubar=nubar,
                 z=z, cost=p.cost(x))
+    record_model_candidate(candidate)
+    return candidate
 
 
 def solve_given_r(model, r, up=()):
@@ -275,6 +288,7 @@ def solve_given_r(model, r, up=()):
     p = as_problem(model)
     @lru_cache(maxsize=512)
     def evaluate(w):
+        check_search_deadline()
         return candidates_at(w, p, r, up)
     grid = np.unique(np.r_[-np.geomspace(max(.05, p.R.max()), 1e-7, 50), 0.,
                           np.geomspace(1e-7, max(.05, p.alpha+1), 50),
@@ -317,10 +331,14 @@ def solve_given_r(model, r, up=()):
 def solve_jit(model, verbose=False):
     """Algorithm 1: reachable terminals and branches of Theorem 2(d)."""
     p = as_problem(model)
+    # Structural configurations: one terminal and up to two upper branches.
+    space_size = p.size + p.size * (p.size - 1) // 2 + p.size * (p.size - 1) * (p.size - 2) // 6
+    set_search_space(space_size, "terminal_upper_branch_configurations")
     zeros = np.zeros(p.size)
     _, r0, _ = value(zeros, p)  # verifies passive coverage
     best = _candidate(zeros, p, r0)
     if p.budget == 0 or p.dx == 0:
+        resolve_search_units(space_size)
         return best
     if p.reachable(0):
         lo, hi = max(0., p.dx/p.capacity[0]-1), p.budget/p.cost_weights[0]
@@ -334,12 +352,17 @@ def solve_jit(model, verbose=False):
         candidate = _candidate(x, p, 0, lam=lam, mu=mu, nubar=nubar)
         if candidate is not None and candidate['V'] > best['V']:
             best = candidate
+    resolve_search_units()  # terminal zero, solved or excluded by reachability
     for r in range(1, p.size):
+        check_search_deadline()
         if not p.reachable(r):
+            resolve_search_units(1 + r + r * (r - 1) // 2)
             continue
-        branches = [()] + [(k,) for k in range(r)] + list(combinations(range(r), 2))
+        branches = chain([()], ((k,) for k in range(r)), combinations(range(r), 2))
         for up in branches:
+            check_search_deadline()
             candidate = solve_given_r(p, r, up)
+            resolve_search_units()
             if candidate is not None and candidate['V'] > best['V']:
                 best = candidate
                 if verbose:

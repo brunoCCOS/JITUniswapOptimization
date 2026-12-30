@@ -1,3 +1,7 @@
+from optimization.utility import (
+    check_search_deadline, record_search_candidate, count_search_evaluation,
+    set_search_space, resolve_search_units,
+)
 import math
 from .parameters import TickParams
 
@@ -15,11 +19,15 @@ class ProportionalSolver:
         best_utility = 0.0
 
         num_ranges = len(params)
+        set_search_space(max(1, num_ranges - 1),
+                         "single_range_decision" if num_ranges == 1 else "consecutive_range_pairs")
 
         # m_0 = \bar{m} (Lines 2 and 3 in Algorithm 1)
         if num_ranges == 1:
             p = params[0]
             L_m = self._proposition_3_1(p, F, L_max = 0)
+            count_search_evaluation()
+            resolve_search_units()
             # The single-range branch is a closed-form decision, not scored
             # with the same two-range comparison used below. Do not invent a
             # comparable internal objective value.
@@ -30,6 +38,7 @@ class ProportionalSolver:
             p, p_prev = params[j], params[j+1]
             
             allocations, utility_value = self._theorem_5_3(p, p_prev, F, budget, px)
+            resolve_search_units()
             if allocations is None:
                 continue
 
@@ -41,6 +50,7 @@ class ProportionalSolver:
                     {"lower_tick": p.lower_idx, "upper_tick": p.upper_idx, "liquidity": L_m},
                 ]
                 best_utility = utility_value
+                record_search_candidate(best_positions, best_utility)
             
         self.last_run = {"selection_model": "KH_closed_form", "analytical_selection_utility_usd": float(best_utility), "analytical_score_status": "ranked_pairwise_candidates" if best_positions else "no_liquidity_selected", "candidate_pairs": num_ranges - 1}
         return best_positions
@@ -195,6 +205,7 @@ class ProportionalSolver:
 
     @classmethod
     def _theorem_5_3(cls, p: TickParams, p_prev: TickParams, F, B, px):
+        check_search_deadline()
         solution_lemma_5_1 = cls._lemma_5_1(p, p_prev, F, B, px)
         solution_lemma_5_2 = cls._lemma_5_2(p, F)
 
@@ -251,7 +262,9 @@ class ProportionalSolver:
 
         if L_m > p.L_max:
             # Utility function in the sentence below Eq. (33)
-            return px * dx * (F - R * (L_m + P)/(C + L_m + P)) * L_m / (L_m + P)
+            score = px * dx * (F - R * (L_m + P)/(C + L_m + P)) * L_m / (L_m + P)
+            count_search_evaluation()
+            return score
         
         R0, R0_prime, P0 = p_prev.R, p_prev.R_prime, p_prev.P
 
@@ -269,5 +282,7 @@ class ProportionalSolver:
 
         range_prev_term = px * dx_prev * (F - R0 * (L_prev + P0)/(C0_effective + L_prev + P0)) * L_prev / (L_prev + P0)
         
-        return range_m_term + range_prev_term
+        score = range_m_term + range_prev_term
+        count_search_evaluation()
+        return score
 

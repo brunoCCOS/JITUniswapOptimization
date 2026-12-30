@@ -8,6 +8,7 @@ exact for the simulation, but slower than the analytical optimizer.
 Relies on the shared Utility object for swap-simulation-based scoring
 (Utility.utility_liq / Utility.set_ticks).
 """
+from optimization.utility import check_search_deadline, set_search_space, resolve_search_units
 
 import sys
 import time
@@ -42,6 +43,7 @@ class CombinatorialOptimizer:
         search runs for at most ``time_constrain`` seconds by default (one
         minute); pass ``None`` to disable the deadline.
         """
+        check_search_deadline()
         u = self.utility
         state = self.swap.state
         ts = state.tick_space
@@ -77,6 +79,7 @@ class CombinatorialOptimizer:
         lowers = sorted(range(lo, hi + ts, ts), key=lambda x: abs(x - end_r))
         max_width = (hi - lo) // ts + 1
 
+        set_search_space(max_width * (max_width + 1) // 2, "tick_intervals")
         count = 0
         history = [{"elapsed_s": 0.0, "candidate_count": 0, "best_utility_usd": 0.0, "tick_lower": None, "tick_upper": None}]
         truncated = False
@@ -96,6 +99,7 @@ class CombinatorialOptimizer:
                     truncated = True
                     break
 
+                check_search_deadline()
                 u.set_ticks(a, b)
 
                 # Max liquidity affordable in [a, b] with the given budget.
@@ -106,6 +110,7 @@ class CombinatorialOptimizer:
                 # Line search over liquidity, scoring via swap simulation.
                 opt_utility, opt_liq = opt_func(u.utility_liq, 0, max_liq, **func_args)
 
+                resolve_search_units()
                 if opt_utility > best_utility:
                     best_utility = opt_utility
                     best = {"lower_tick": a, "upper_tick": b, "liquidity": opt_liq}
